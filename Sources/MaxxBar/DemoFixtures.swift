@@ -17,7 +17,39 @@ extension Array where Element == LLMQuotaHistorySample {
     ]
 }
 
+extension Array where Element == LLMQuotaHistorySample {
+    /// `.demo` plus a Claude 5 hour window that is burning about 14% an hour with 3h 30m to the reset: it empties
+    /// in roughly 2h 50m. Pairs with `LLMUsageSnapshot.demoClaudeRunningOut`; for MAXXBAR_RENDER_RUNOUT renders.
+    static var demoClaudeRunningOut: [LLMQuotaHistorySample] {
+        let now = Date()
+        let reset = now.addingTimeInterval(12_600)
+        let readings: [(minutesAgo: Double, remaining: Int)] = [(90, 61), (60, 54), (30, 47)]
+        // The forecast ignores readings logged under a different plan, so match the demo snapshot's.
+        let plan = LLMUsageSnapshot.demo.claudePlanType
+        return .demo + readings.map {
+            LLMQuotaHistorySample(
+                sampledAt: now.addingTimeInterval(-$0.minutesAgo * 60), primaryRemainingPercent: nil, weeklyRemainingPercent: nil,
+                claudeWeeklyRemainingPercent: 52, claudeFiveHourRemainingPercent: $0.remaining, claudePlanType: plan,
+                claudeFiveHourResetAt: reset
+            )
+        }
+    }
+}
+
 extension LLMUsageSnapshot {
+    /// `.demo` with Claude at 40% left and 3h 30m to the reset, so the runway card shows its "Runs out in" line.
+    static var demoClaudeRunningOut: LLMUsageSnapshot {
+        var snapshot = LLMUsageSnapshot.demo
+        let reset = Date().addingTimeInterval(12_600)
+        if let index = snapshot.limits.firstIndex(where: { $0.name == "Claude" }) {
+            snapshot.limits[index].primary = LLMUsageWindow(
+                label: "5h", usedPercent: 60, remainingPercent: 40, resetAt: reset, windowSeconds: 18_000
+            )
+        }
+        snapshot.lastUpdated = Date()
+        return snapshot
+    }
+
     static let empty = LLMUsageSnapshot(
         email: nil,
         planType: nil,

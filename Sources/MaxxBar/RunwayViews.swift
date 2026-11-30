@@ -37,7 +37,8 @@ struct LLMRunwayPanelView: View {
                                 onCheckNow: limit.name == "Claude" ? onCheckClaudeNow : nil,
                                 isChecking: limit.name == "Claude" && isCheckingClaude,
                                 checkNote: limit.name == "Claude" ? claudeCheckNote : nil,
-                                signIn: limit.name == "Claude" ? claudeSignInPrompt : nil
+                                signIn: limit.name == "Claude" ? claudeSignInPrompt : nil,
+                                fiveHourEmptyAt: limit.name == "Claude" ? claudeFiveHourEmptyAt(limit) : nil
                             )
                         }
                     }
@@ -99,6 +100,15 @@ struct LLMRunwayPanelView: View {
                                   note: claudeSignInNote, action: onSignInToClaude)
     }
 
+    /// The same forecast the menu bar shows as "out 2h50", from the same history array.
+    private func claudeFiveHourEmptyAt(_ limit: LLMUsageLimit) -> Date? {
+        guard let window = limit.shortWindow else { return nil }
+        return RunwayForecast.fiveHourEmptyAt(
+            provider: "Claude", window: window, plan: snapshot.claudePlanType,
+            history: quotaHistory, now: snapshot.lastUpdated ?? Date()
+        )
+    }
+
     private func runwayTitle(for limit: LLMUsageLimit) -> String {
         limit.name == "Codex"
             ? "CODEX RUNWAY (\(planName(snapshot.planType)))"
@@ -117,6 +127,8 @@ struct LLMUsageLimitCard: View {
     var isChecking = false
     var checkNote: String? = nil
     var signIn: ClaudeSignInPrompt? = nil
+    /// Claude only: when the 5 hour window is predicted to run out before it resets.
+    var fiveHourEmptyAt: Date? = nil
     @State private var resetDetailsPresented = false
 
     var body: some View {
@@ -177,7 +189,10 @@ struct LLMUsageLimitCard: View {
                     .foregroundStyle(.white.opacity(0.56))
             } else {
                 ForEach(windows, id: \.label) { window in
-                    LLMUsageProgress(window: window, color: providerColor)
+                    LLMUsageProgress(
+                        window: window, color: providerColor,
+                        emptyAt: window == limit.shortWindow ? fiveHourEmptyAt : nil
+                    )
                 }
                 if signIn?.needsSignIn == true, let unavailableMessage {
                     Text(unavailableMessage)
