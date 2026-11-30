@@ -78,12 +78,12 @@ final class MemoryModel: ObservableObject {
         self.llmQuotaHistory = llmQuotaHistory
     }
 
-    func applyDemoSnapshots() {
+    func applyDemoSnapshots(claudeRunningOut: Bool = false) {
         sensors = .demo
         cpuGPU = CPUReader.read(previous: nil, sensors: .demo).snapshot
-        llmUsage = .demo
+        llmUsage = claudeRunningOut ? .demoClaudeRunningOut : .demo
         aiUsage = .demo
-        llmQuotaHistory = .demo
+        llmQuotaHistory = claudeRunningOut ? .demoClaudeRunningOut : .demo
     }
 
     func seedInitialMemorySnapshot() {

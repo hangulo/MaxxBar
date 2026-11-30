@@ -438,15 +438,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func forecastEmpty(provider: String, window: LLMUsageWindow, plan: String?, weekly: Bool) -> Date? {
         let now = model.llmUsage.lastUpdated ?? Date()
         guard weekly else {
-            let history = model.llmQuotaHistory.suffix(120).compactMap { sample -> RunwayForecast.Reading? in
-                guard let percent = sample.fiveHourRemainingPercent(for: provider) else { return nil }
-                return RunwayForecast.Reading(
-                    at: sample.sampledAt, remainingPercent: percent,
-                    resetAt: sample.fiveHourResetAt(for: provider), plan: sample.plan(for: provider)
-                )
-            }
-            let current = RunwayForecast.Reading(at: now, remainingPercent: window.remainingPercent, resetAt: window.resetAt, plan: plan)
-            return RunwayForecast.emptyAt(history.filter { $0.at < now } + [current], minimumSpan: 15 * 60)
+            return RunwayForecast.fiveHourEmptyAt(
+                provider: provider, window: window, plan: plan, history: model.llmQuotaHistory, now: now
+            )
         }
         let history = model.llmQuotaHistory.compactMap { sample -> QuotaWasteForecast.Point? in
             guard let percent = sample.weeklyRemainingPercent(for: provider) else { return nil }

@@ -7,7 +7,8 @@ enum PopoverRenderer {
         // MAXXBAR_RENDER_HEIGHT renders a taller popover, for screenshots of cards below the fold.
         let height = ProcessInfo.processInfo.environment["MAXXBAR_RENDER_HEIGHT"].flatMap(Double.init) ?? 662
         let model = MemoryModel(snapshot: .demo, history: MemoryBreakdown.demoHistory())
-        model.applyDemoSnapshots()
+        // MAXXBAR_RENDER_RUNOUT=1 renders Claude's 5 hour window as running out before its reset.
+        model.applyDemoSnapshots(claudeRunningOut: ProcessInfo.processInfo.environment["MAXXBAR_RENDER_RUNOUT"] == "1")
         let view = MemoryPopoverView(
             model: model,
             onPopOut: {},

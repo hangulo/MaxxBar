@@ -611,4 +611,14 @@ extension Color {
     static let wiredPink = Color(red: 248 / 255, green: 65 / 255, blue: 151 / 255)
     static let compressedYellow = Color(red: 255 / 255, green: 202 / 255, blue: 18 / 255)
     static let freeGray = Color(red: 104 / 255, green: 111 / 255, blue: 132 / 255)
+    /// The warm amber the menu bar uses for "out 2h50" (see StatusTitleView.amberUsageColor).
+    static let runOutAmber = Color(red: 1.0, green: 0.72, blue: 0.18)
+}
+
+/// "2h 50m", "2h", "45m": whole minutes. The run-out time rounds down like the menu bar's "out 2h50"; pass
+/// `roundUp` for a time until a reset, which the menu bar rounds up.
+func runwayDuration(_ seconds: TimeInterval, roundUp: Bool = false) -> String {
+    let minutes = max(Int(roundUp ? ceil(seconds / 60) : seconds / 60), 0)
+    guard minutes >= 60 else { return "\(minutes)m" }
+    return minutes % 60 == 0 ? "\(minutes / 60)h" : "\(minutes / 60)h \(minutes % 60)m"
 }

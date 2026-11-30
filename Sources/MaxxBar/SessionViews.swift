@@ -712,6 +712,8 @@ struct LLMSessionDetailRow: View {
 struct LLMUsageProgress: View {
     let window: LLMUsageWindow?
     var color: Color = .accentBlue
+    /// When this window is predicted to hit 0% before it resets; shows a warm "Runs out in ..." line.
+    var emptyAt: Date? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -742,7 +744,20 @@ struct LLMUsageProgress: View {
             .font(.system(size: 11, weight: .regular))
             .foregroundStyle(.white.opacity(0.54))
             .monospacedDigit()
+            if let runOutText {
+                Text(runOutText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.runOutAmber)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+    }
+
+    private var runOutText: String? {
+        guard let emptyAt, let resetAt = window?.resetAt else { return nil }
+        let now = Date()
+        return "Runs out in \(runwayDuration(emptyAt.timeIntervalSince(now))), before the reset in \(runwayDuration(resetAt.timeIntervalSince(now), roundUp: true))"
     }
 
     private var usedRatio: CGFloat {
