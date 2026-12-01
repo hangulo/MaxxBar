@@ -10,7 +10,7 @@ let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UU
 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: directory) }
 var now = Date(timeIntervalSince1970: 1_000_000)
-var current: ClaudeOAuthCredential? = credential("valid", expires: 1_000_100)
+var current: ClaudeOAuthCredential? = credential("valid", expires: 1_000_300)
 var runs = 0
 // What Claude Code leaves in its storage after a keep-alive request.
 var outcome: () -> ClaudeOAuthCredential? = { credential("refreshed-\(runs)", expires: now.timeIntervalSince1970 + 28_800) }
@@ -26,13 +26,14 @@ func manager(_ name: String, enabled: Bool = true) -> ClaudeCredentialManager {
                             clock: { now }, enabled: enabled)
 }
 
-// A valid token is used as-is, even close to expiry: Claude Code refreshes only after expiry.
+// A valid token with more than two minutes left is used as-is.
 let keeper = manager("keeper")
 var result = keeper.read()
 assert(result.accessToken == "valid" && !result.refreshed && runs == 0)
 
-// After expiry: one keep-alive run, verified, and flagged so usage is read right away.
-now = now.addingTimeInterval(200)
+// After a long pause (here the token expired 100 seconds ago): one keep-alive run, verified, and flagged so
+// usage is read right away. The expired token is never handed out.
+now = now.addingTimeInterval(400)
 result = keeper.read()
 assert(result.accessToken == "refreshed-1" && result.refreshed && runs == 1 && keeper.state == nil)
 // A rejected token (HTTP 401) also triggers one run.
@@ -152,4 +153,55 @@ assert(caching.read(rejectedAccessToken: "cached").accessToken == "rotated" && l
 now = now.addingTimeInterval(7_300)
 current = credential("next", expires: now.timeIntervalSince1970 + 3_600)
 assert(caching.read().accessToken == "next" && loads == 3)
+
+// Last two minutes before expiry: one early renewal. When it works, the new token is used right away.
+now = Date(timeIntervalSince1970: 2_000_000)
+current = credential("soon", expires: now.timeIntervalSince1970 + ClaudeCredentialManager.renewalLead - 1)
+outcome = { credential("early-renewed", expires: now.timeIntervalSince1970 + 28_800) }
+var early = manager("early")
+var runsBefore = runs
+result = early.read()
+assert(result.accessToken == "early-renewed" && result.refreshed && result.error == nil && runs == runsBefore + 1)
+assert(early.read().accessToken == "early-renewed" && runs == runsBefore + 1) // cached, long validity
+
+// Exactly at the edge (lead seconds left) nothing runs: the token has enough time.
+current = credential("edge", expires: now.timeIntervalSince1970 + ClaudeCredentialManager.renewalLead + 1)
+early = manager("early-edge")
+runsBefore = runs
+assert(early.read().accessToken == "edge" && runs == runsBefore)
+
+// An early run that changes nothing is harmless: the valid token is used, no error, no persisted attempt,
+// and no second run within the retry delay.
+current = credential("soon-2", expires: now.timeIntervalSince1970 + 60)
+let unchanged = current
+outcome = { unchanged }
+early = manager("early-fail")
+runsBefore = runs
+result = early.read()
+assert(result.accessToken == "soon-2" && !result.refreshed && result.error == nil && result.signInProblem == nil)
+assert(runs == runsBefore + 1 && early.state == nil)
+assert(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("early-fail.json").path))
+now = now.addingTimeInterval(30)
+assert(early.read().accessToken == "soon-2" && runs == runsBefore + 1)
+// A different credential (for example one Claude Code rotated itself) gets its own single early attempt.
+current = credential("soon-3", expires: now.timeIntervalSince1970 + 90)
+let unchanged3 = current
+outcome = { unchanged3 }
+assert(early.read().accessToken == "soon-3" && runs == runsBefore + 2)
+assert(early.read().accessToken == "soon-3" && runs == runsBefore + 2)
+
+// Disabled keep-alive never runs an early renewal either.
+current = credential("soon-off", expires: now.timeIntervalSince1970 + 30)
+runsBefore = runs
+result = manager("early-off", enabled: false).read()
+assert(result.accessToken == "soon-off" && runs == runsBefore)
+
+// A token without a refresh token cannot be renewed early.
+current = credential("soon-norefresh", expires: now.timeIntervalSince1970 + 30, refresh: nil)
+runsBefore = runs
+assert(manager("early-norefresh").read().accessToken == "soon-norefresh" && runs == runsBefore)
+
+// An early renewal is logged without any token.
+let earlyLog = try String(contentsOf: directory.appendingPathComponent("early.log"), encoding: .utf8)
+assert(earlyLog.contains("attempt=early") && earlyLog.contains("result=renewed") && !earlyLog.contains("early-renewed"))
 print("Claude keep-alive checks passed")

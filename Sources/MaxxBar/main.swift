@@ -154,7 +154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var detachedWindow: NSWindow?
     private var timer: Timer?
     private var lastVisibleProviders = ProviderVisibility.visibleProviders
-    private var pauseReasons = Set<String>()
+    /// Sleep, display and lock state; decides what each refresh tick may do (see RefreshActivityState).
+    private var activity = RefreshActivityState()
+    private var refreshSocket: RefreshSocketServer?
     private let clipboardFlowMonitor = ClipboardFlowMonitor()
     private var currentPopoverPanel: StatsPanel = .runway
     private var currentPopoverSize = PopoverSizePreference.load()
@@ -215,10 +217,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // Launched while the screen is locked or off (an update, a login item): start in the right mode. The first
+        // read is still a full one, because the quota-only ticks reuse its local scan.
+        activity = RefreshActivityState(
+            displayAsleep: CGDisplayIsAsleep(CGMainDisplayID()) != 0, screenLocked: Self.screenIsLockedNow()
+        )
         refreshStatusInBackground()
         refreshLLMUsageInBackground(force: true)
         startRefreshTimer()
         observeLockAndSleep()
+        startRefreshSocket()
 
         if shouldVerifyPopoverAction {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -234,8 +242,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 15 seconds while the popover or window is showing live stats; otherwise once a minute, which is all
-    /// the menu bar countdown and the 60 second activity sample need.
-    private var desiredRefreshInterval: TimeInterval { isDetailedUIVisible ? 15 : 60 }
+    /// the menu bar countdown and the 60 second activity sample need. A locked or dark screen shows nothing.
+    private var desiredRefreshInterval: TimeInterval { activity.mode == .full && isDetailedUIVisible ? 15 : 60 }
 
     private func startRefreshTimer() {
         timer?.invalidate()
@@ -245,6 +253,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 if self.desiredRefreshInterval != interval {
                     self.startRefreshTimer()
+                }
+                // Locked or display off: only the quotas refresh. No memory or CPU sampling, no clipboard
+                // monitor, no transcript scans; the Claude schedule and its gates decide whether a request goes out.
+                guard self.activity.mode == .full else {
+                    self.refreshLLMUsageInBackground(refreshLocal: false, quotaOnly: true)
+                    return
                 }
                 self.updateStatusTitle()
                 self.startClipboardFlowMonitor()
@@ -260,50 +274,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timer?.tolerance = 5
     }
 
-    /// Nothing is sampled or polled while the screen is locked, the display sleeps, or the Mac sleeps.
-    /// One refresh runs on return so the menu bar is current right away.
+    /// Only a real system sleep stops the timer. While the screen is locked or the display is off the Mac is awake
+    /// and online, so the Claude quota keeps refreshing on its normal schedule (nothing heavy runs, see
+    /// RefreshActivityState). One refresh runs on return so the menu bar is current right away.
     private func observeLockAndSleep() {
         let workspace = NSWorkspace.shared.notificationCenter
         let distributed = DistributedNotificationCenter.default()
-        let pauses: [(NotificationCenter, Notification.Name)] = [
-            (workspace, NSWorkspace.willSleepNotification),
-            (workspace, NSWorkspace.screensDidSleepNotification),
-            (distributed, Notification.Name("com.apple.screenIsLocked"))
+        let events: [(NotificationCenter, Notification.Name, RefreshActivityState.Event)] = [
+            (workspace, NSWorkspace.willSleepNotification, .willSleep),
+            (workspace, NSWorkspace.didWakeNotification, .didWake),
+            (workspace, NSWorkspace.screensDidSleepNotification, .displaySleep),
+            (workspace, NSWorkspace.screensDidWakeNotification, .displayWake),
+            (distributed, Notification.Name("com.apple.screenIsLocked"), .locked),
+            (distributed, Notification.Name("com.apple.screenIsUnlocked"), .unlocked)
         ]
-        let resumes: [(NotificationCenter, Notification.Name)] = [
-            (workspace, NSWorkspace.didWakeNotification),
-            (workspace, NSWorkspace.screensDidWakeNotification),
-            (distributed, Notification.Name("com.apple.screenIsUnlocked"))
-        ]
-        for (center, name) in pauses {
+        for (center, name, event) in events {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.pauseRefreshing(name) }
-            }
-        }
-        for (center, name) in resumes {
-            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.resumeRefreshing(name) }
+                Task { @MainActor in self?.handle(event) }
             }
         }
     }
 
-    private func pauseRefreshing(_ reason: Notification.Name) {
-        pauseReasons.insert(reason.rawValue)
-        timer?.invalidate()
-        timer = nil
+    private func handle(_ event: RefreshActivityState.Event) {
+        let action = activity.apply(event)
+        if activity.mode == .paused {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        // The timer interval follows the mode (60 s in quota-only mode), and a wake restarts a stopped timer.
+        if timer == nil || desiredRefreshInterval != timer?.timeInterval { startRefreshTimer() }
+        switch action {
+        case .resumeFull:
+            refreshStatusInBackground()
+            refreshLLMUsageInBackground(force: true, refreshLocal: false, claudeTrigger: .wake)
+        case .quotaWake:
+            refreshLLMUsageInBackground(force: true, refreshLocal: false, quotaOnly: true, claudeTrigger: .wake)
+        case .none:
+            break
+        }
     }
 
-    private func resumeRefreshing(_ reason: Notification.Name) {
-        switch reason {
-        case NSWorkspace.didWakeNotification: pauseReasons.remove(NSWorkspace.willSleepNotification.rawValue)
-        case NSWorkspace.screensDidWakeNotification: pauseReasons.remove(NSWorkspace.screensDidSleepNotification.rawValue)
-        default: pauseReasons.remove("com.apple.screenIsLocked")
+    nonisolated private static func screenIsLockedNow() -> Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    /// `refresh.sock`: other code (the iPhone usage relay, a script) can ask for a Claude refresh. It works with the
+    /// screen locked. The verify actions run a second copy of the app that must not take the live app's socket.
+    private func startRefreshSocket() {
+        guard !shouldVerifyPopoverAction, !shouldVerifyPopOutAction else { return }
+        let server = RefreshSocketServer { [weak self] command, deadline in
+            let done = DispatchSemaphore(value: 0)
+            let box = SocketReplyBox()
+            Task { @MainActor in
+                if let self {
+                    box.set(await self.answer(command))
+                }
+                done.signal()
+            }
+            let wait = max(deadline.timeIntervalSinceNow, 0)
+            guard done.wait(timeout: .now() + wait) == .success, let reply = box.value else {
+                return RefreshSocketProtocol.Reply(ok: false, error: "timed out")
+            }
+            return reply
         }
-        // Waking the display at the lock screen is not a return: wait for the unlock.
-        guard pauseReasons.isEmpty, timer == nil else { return }
-        startRefreshTimer()
-        refreshStatusInBackground()
-        refreshLLMUsageInBackground(force: true, refreshLocal: false, claudeTrigger: .wake)
+        if server.start() {
+            refreshSocket = server
+        } else {
+            fputs("MaxxBar: could not create the refresh socket\n", stderr)
+        }
+    }
+
+    private func answer(_ command: RefreshSocketProtocol.Command) async -> RefreshSocketProtocol.Reply {
+        switch command {
+        case .status:
+            return model.claudeStatusReply()
+        case .refresh:
+            let reply = await withCheckedContinuation { continuation in
+                model.refreshClaudeForSocket { continuation.resume(returning: $0) }
+            }
+            updateStatusTitle()
+            statusItem?.button?.toolTip = statusToolTip()
+            return reply
+        case .unknown:
+            return RefreshSocketProtocol.Reply(ok: false, error: "unknown command")
+        }
     }
 
     private func startClipboardFlowMonitor() {
@@ -313,6 +369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        refreshSocket?.stop()
         clipboardFlowMonitor.stop()
     }
 
@@ -333,9 +390,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshLLMUsageInBackground(
-        force: Bool = false, refreshLocal: Bool = true, claudeTrigger: ClaudePollTrigger = .scheduled
+        force: Bool = false, refreshLocal: Bool = true, quotaOnly: Bool = false,
+        claudeTrigger: ClaudePollTrigger = .scheduled
     ) {
-        model.refreshLLMUsageInBackground(force: force, refreshLocal: refreshLocal, claudeTrigger: claudeTrigger) { [weak self] in
+        model.refreshLLMUsageInBackground(
+            force: force, refreshLocal: refreshLocal, quotaOnly: quotaOnly, claudeTrigger: claudeTrigger
+        ) { [weak self] in
             guard let self else { return }
             self.updateStatusTitle()
             self.statusItem?.button?.toolTip = self.statusToolTip()
@@ -361,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             currentPopoverPanel = selectedPanel
             popover.contentViewController = makePopoverContent(selectedPanel: selectedPanel)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            if timer != nil, pauseReasons.isEmpty { startRefreshTimer() }
+            if timer != nil, activity.mode == .full { startRefreshTimer() }
             refreshInBackground()
             if selectedPanel == .llmUsage || selectedPanel == .runway {
                 refreshLLMUsageInBackground(force: true, claudeTrigger: .popoverOpened)
@@ -581,6 +641,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fputs("pop-out verification failed\n", stderr)
             exit(1)
         }
+    }
+}
+
+/// Hands the reply of a main-actor refresh back to the socket server's thread.
+private final class SocketReplyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reply: RefreshSocketProtocol.Reply?
+
+    func set(_ reply: RefreshSocketProtocol.Reply) {
+        lock.lock()
+        self.reply = reply
+        lock.unlock()
+    }
+
+    var value: RefreshSocketProtocol.Reply? {
+        lock.lock()
+        defer { lock.unlock() }
+        return reply
     }
 }
 

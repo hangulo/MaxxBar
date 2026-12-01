@@ -203,12 +203,14 @@ enum UsageFeedWriter {
             .appendingPathComponent("usage-feed.json")
     }
 
-    /// Returns true when the file was written.
+    /// Returns true when the file was written. `force` writes even when nothing but `checkedAt` moved, so an
+    /// explicit refresh (the refresh socket) always leaves the new reading time in the file.
     @discardableResult
     static func publish(
         _ snapshot: LLMUsageSnapshot,
         closedWindows: [UsageFeed.ClosedWindow] = [],
-        to target: URL? = UsageFeedWriter.url
+        to target: URL? = UsageFeedWriter.url,
+        force: Bool = false
     ) -> Bool {
         // Nothing read yet (first launch tick): keep the last file instead of replacing it with an empty one.
         guard let target, !snapshot.limits.isEmpty || !snapshot.usageBuckets.isEmpty else { return false }
@@ -222,7 +224,7 @@ enum UsageFeedWriter {
            let existing = try? UsageFeed.decoder().decode(UsageFeed.self, from: data) {
             lastWritten = existing
         }
-        if let lastWritten, feed.sameContent(as: lastWritten) { return false }
+        if !force, let lastWritten, feed.sameContent(as: lastWritten) { return false }
         guard let data = try? UsageFeed.encoder().encode(feed) else { return false }
         do {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)

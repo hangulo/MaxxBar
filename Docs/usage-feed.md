@@ -11,9 +11,20 @@ Read this file instead of MaxxBar's internal files. Its fields keep their names 
 ## When it is written
 
 - After each usage refresh, and after "Check now" on the Claude card.
+- After a refresh asked for through the refresh socket (below), even when only `checkedAt` moved, so the file always carries the new reading time.
 - Only when the content changed. A new `checkedAt` alone counts as a change once it has moved 5 minutes, so a reader can trust the age to within 5 minutes.
 - Atomically (write to a temporary file, then rename), so a reader never sees half a file.
 - Never with nothing in it: before the first reading after launch, the previous file stays.
+
+## Asking for a fresh reading
+
+The feed is refreshed on MaxxBar's own schedule (at most about 15 minutes apart for Claude, more often while Claude is in use), including while the screen is locked. A reader that needs a newer Claude reading can ask: connect to `~/Library/Application Support/MaxxBar/refresh.sock` (Unix domain socket, mode 0600), send `refresh` and a newline, and read one JSON line:
+
+```
+{"ok":true,"checkedAt":"2026-11-30T23:24:24Z","ageSeconds":3,"source":"endpoint","skipped":null,"error":null}
+```
+
+`ok` is true when a Claude reading exists that is at most 2 minutes old. `skipped` says why no new request was made (a 429 cooldown, the 60 second gap or the hourly limit); `error` carries the provider's message. `status` returns the same line without asking the usage endpoint. From a shell: `~/Library/Application Support/MaxxBar/maxxbar-refresh` (or `status`), which exits 0 when `ok` is true. By the time `refresh` replies, `usage-feed.json` has been rewritten.
 
 ## Versioning
 

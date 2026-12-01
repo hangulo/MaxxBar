@@ -90,6 +90,10 @@ final class ClaudeCredentialManager: @unchecked Sendable {
     }
     static let keepAliveDefaultsKey = "ClaudeKeepAlive"
     static let retryDelay: TimeInterval = 600
+    /// A token that expires within this long is renewed before it is used, so a usage request never goes out
+    /// with a token that dies in flight. This renewal is best effort: if no new token appears, the still valid
+    /// one is used and nothing is counted against the keep-alive attempts.
+    static let renewalLead: TimeInterval = 120
     static let maxAttempts = 2
     static let gaveUpMessage = "Couldn't refresh Claude Code's sign-in automatically. Click Sign in again to reconnect."
     static let expiredMessage = "Claude Code's sign-in has expired. Click Sign in again to reconnect."
@@ -129,6 +133,9 @@ final class ClaudeCredentialManager: @unchecked Sendable {
     /// until its own expiry or until Claude rejects it.
     private var cached: ClaudeOAuthCredential?
     private var cachedEndsAt: Date?
+    /// The last early renewal attempt (credential fingerprint and time), kept in memory only: at most one per
+    /// `retryDelay` for the same credential.
+    private var lastEarlyRenewal: (fingerprint: String, at: Date)?
     /// The sign-in end and problem from the latest read, including the retry after a rejected token.
     private(set) var lastSignIn: (endsAt: Date?, problem: ClaudeSignInProblem?) = (nil, nil)
 
@@ -159,7 +166,9 @@ final class ClaudeCredentialManager: @unchecked Sendable {
 
     private func readLocked(rejectedAccessToken: String?) -> ReadResult {
         let now = clock()
-        if rejectedAccessToken == nil, let cached, cached.isValid(at: now) {
+        // A cached token is reused only while it has more than `renewalLead` left, so one about to expire is
+        // looked at again (and renewed) before it is used.
+        if rejectedAccessToken == nil, let cached, cached.isValid(at: now.addingTimeInterval(Self.renewalLead)) {
             return ReadResult(accessToken: cached.accessToken, signInEndsAt: cachedEndsAt)
         }
         cached = nil
@@ -171,8 +180,12 @@ final class ClaudeCredentialManager: @unchecked Sendable {
                               signInProblem: timeLimit ? .timeLimit : .signedOut)
         }
         let rejected = rejectedAccessToken == credential.accessToken
-        // Claude Code refreshes once its token has expired, so the keep-alive waits for expiry.
+        // Claude Code refreshes once its token has expired, so the keep-alive waits for expiry, except for the
+        // last `renewalLead` seconds, where one early attempt is made and a failure is harmless.
         guard rejected || !credential.isValid(at: now) else {
+            if credential.expiresAt != nil, !credential.isValid(at: now.addingTimeInterval(Self.renewalLead)) {
+                return renewEarlyLocked(credential: credential, endsAt: endsAt, now: now)
+            }
             // Without an expiry the token cannot be cached safely; read it again next time.
             if credential.expiresAt != nil {
                 cached = credential
@@ -223,6 +236,34 @@ final class ClaudeCredentialManager: @unchecked Sendable {
         return ReadResult(error: "Couldn't refresh Claude Code's sign-in yet; trying again at \(retry).", signInEndsAt: endsAt)
     }
 
+    /// The token is still valid but expires within `renewalLead`. Try one keep-alive run, then use whichever
+    /// token is stored. Unlike the renewal of an expired token this never returns an error and never writes
+    /// the persisted attempt state, so a run that changes nothing costs one Haiku request and no more.
+    private func renewEarlyLocked(credential: ClaudeOAuthCredential, endsAt: Date?, now: Date) -> ReadResult {
+        let stillValid = ReadResult(accessToken: credential.accessToken, signInEndsAt: endsAt)
+        let recentlyTried = lastEarlyRenewal.map {
+            $0.fingerprint == credential.fingerprint && now.timeIntervalSince($0.at) < Self.retryDelay
+        } ?? false
+        guard enabled, credential.refreshToken != nil, !recentlyTried else { return stillValid }
+        lastEarlyRenewal = (credential.fingerprint, now)
+        let run = keepAlive()
+        let afterStored = load()
+        let after = afterStored.credential
+        let renewed = after.map { current in
+            current.accessToken != credential.accessToken && current.refreshToken != nil
+                && current.isValid(at: clock())
+                && (current.expiresAt ?? .distantFuture) > (credential.expiresAt ?? .distantPast)
+        } ?? false
+        appendLog(run: run, before: credential.expiresAt, after: after?.expiresAt, renewed: renewed, attempt: 0)
+        if renewed, let after {
+            cached = after
+            cachedEndsAt = afterStored.endsAt
+            clearStateLocked()
+            return ReadResult(accessToken: after.accessToken, refreshed: true, signInEndsAt: afterStored.endsAt)
+        }
+        return stillValid
+    }
+
     /// Fingerprint of the stored sign-in right now (nil when signed out), read fresh. Used as the baseline
     /// before "Sign in again", so an unchanged credential is not mistaken for the new sign-in.
     func currentSignInFingerprint() -> String? {
@@ -263,7 +304,7 @@ final class ClaudeCredentialManager: @unchecked Sendable {
         let iso = ISO8601DateFormatter()
         let line = [
             iso.string(from: clock()),
-            "attempt=\(attempt)",
+            attempt == 0 ? "attempt=early" : "attempt=\(attempt)",
             "exit=\(run.exitCode.map(String.init) ?? "none")",
             "duration=\(String(format: "%.1f", run.duration))s",
             "expiresBefore=\(before.map(iso.string(from:)) ?? "none")",
