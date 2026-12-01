@@ -491,10 +491,22 @@ enum LLMUsageReader {
     private static let cachedLocalUsageLock = NSLock()
     private static let localUsageMaxAge: TimeInterval = 10 * 60
 
-    private static func localUsage(refresh: Bool) -> (codex: LocalProviderUsage, claude: LocalProviderUsage) {
+    /// True once a full local scan exists, which is what a quota-only refresh reuses.
+    static var hasLocalUsageScan: Bool {
+        cachedLocalUsageLock.lock()
+        defer { cachedLocalUsageLock.unlock() }
+        return cachedLocalUsage != nil
+    }
+
+    /// `quotaOnly` is for refreshes while the screen is locked or off: whatever scan exists is reused however old
+    /// it is, and without one the local numbers stay empty. Nothing here ever scans transcripts or sqlite then.
+    private static func localUsage(refresh: Bool, quotaOnly: Bool = false) -> (codex: LocalProviderUsage, claude: LocalProviderUsage) {
         cachedLocalUsageLock.lock()
         let cached = cachedLocalUsage
         cachedLocalUsageLock.unlock()
+        if quotaOnly {
+            return cached.map { ($0.codex, $0.claude) } ?? (.empty, .empty)
+        }
         if !refresh, let cached, Date().timeIntervalSince(cached.at) < localUsageMaxAge {
             return (cached.codex, cached.claude)
         }
@@ -508,9 +520,10 @@ enum LLMUsageReader {
     }
 
     static func read(
-        checkClaudeNow: Bool = false, refreshLocal: Bool = true, claudeTrigger: ClaudePollTrigger = .scheduled
+        checkClaudeNow: Bool = false, refreshLocal: Bool = true, claudeTrigger: ClaudePollTrigger = .scheduled,
+        quotaOnly: Bool = false
     ) -> LLMUsageSnapshot {
-        let (codexLocal, claudeLocal) = localUsage(refresh: refreshLocal)
+        let (codexLocal, claudeLocal) = localUsage(refresh: refreshLocal, quotaOnly: quotaOnly)
         let local = mergedLocalUsage(codexLocal, claudeLocal)
         var snapshot = ProviderVisibility.showCodex
             ? readCodexUsage(local: local)
@@ -929,7 +942,7 @@ enum LLMUsageReader {
             return .success(limits, warning: warning)
         }
 
-        // Adaptive schedule: 3 min while Claude is in use, 5 min normally, 30 min when idle; never under the 429 floor.
+        // Adaptive schedule: 3 min while Claude is in use, 5 min normally, 15 min when idle; never under the 429 floor.
         // Events (popover, wake, heavy use, a passed reset) can ask sooner, but every request passes the same
         // cooldown, 60-second hard gap and 30-per-hour limit.
         let interval = max(state.refreshInterval(lastActivity: lastActivity, at: now), minimumRefreshAge)

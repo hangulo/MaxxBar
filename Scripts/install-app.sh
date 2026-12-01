@@ -41,5 +41,10 @@ if ! desktop_has_link; then
     ln -s "$INSTALL_APP" "$DESKTOP_LINK"
 fi
 
+# The hand-trigger for the refresh socket, next to the data it reads and writes.
+SUPPORT_DIR="${MAXXBAR_SUPPORT_DIR:-$HOME/Library/Application Support/MaxxBar}"
+mkdir -p "$SUPPORT_DIR"
+install -m 755 "$ROOT_DIR/Scripts/maxxbar-refresh" "$SUPPORT_DIR/maxxbar-refresh"
+
 codesign --verify --deep --strict "$INSTALL_APP"
 echo "$INSTALL_APP"

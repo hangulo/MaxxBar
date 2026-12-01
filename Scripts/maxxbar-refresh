@@ -1,0 +1,29 @@
+#!/bin/sh
+# Asks the running MaxxBar for a Claude usage refresh over its local socket and prints the JSON reply.
+#
+#   maxxbar-refresh            refresh now (the 429 cooldown, 60 second gap and hourly limit still apply)
+#   maxxbar-refresh status     show the current reading without asking the usage endpoint
+#
+# Exit status: 0 when the reply says "ok":true, 1 when it says false, 2 when MaxxBar did not answer.
+# It works while the screen is locked. The socket is mode 0600 in MaxxBar's Application Support folder.
+set -u
+command="${1:-refresh}"
+case "$command" in
+    refresh|status) ;;
+    *) echo "usage: maxxbar-refresh [refresh|status]" >&2; exit 64 ;;
+esac
+socket="${MAXXBAR_REFRESH_SOCKET:-$HOME/Library/Application Support/MaxxBar/refresh.sock}"
+if [ ! -S "$socket" ]; then
+    echo '{"ok":false,"error":"MaxxBar is not running (no refresh socket)"}'
+    exit 2
+fi
+reply="$(printf '%s\n' "$command" | nc -U -w 20 "$socket" 2>/dev/null)" || reply=""
+if [ -z "$reply" ]; then
+    echo '{"ok":false,"error":"no reply from MaxxBar"}'
+    exit 2
+fi
+printf '%s\n' "$reply"
+case "$reply" in
+    *'"ok":true'*) exit 0 ;;
+    *) exit 1 ;;
+esac
