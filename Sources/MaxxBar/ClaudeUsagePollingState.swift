@@ -3,7 +3,7 @@ import Foundation
 /// Why MaxxBar wants a fresh Claude reading. Every request, whatever its trigger, passes the same gate:
 /// the 429 cooldown, the hard minimum gap and the hourly call limit.
 enum ClaudePollTrigger: String {
-    /// The adaptive timer (3 min active, 5 min normal, 30 min idle).
+    /// The adaptive timer (3 min active, 5 min normal, 15 min idle).
     case scheduled
     /// The popover opened on a reading older than `eventMinimumAge`.
     case popoverOpened
@@ -33,11 +33,13 @@ struct ClaudeUsagePollingState: Codable, Equatable {
     /// Every request in the last hour, successful or not, for the hard gap and the hourly limit.
     var recentRequests: [Date]?
 
-    // Estimates from local tokens fill the gaps between readings, so the timer runs slower than before
-    // (it was 2 / 5 / 15 min) and the event triggers above ask at the moments a reading is worth most.
+    // Estimates from local tokens fill the gaps between readings, so the timer runs slower than the old
+    // 2 / 5 / 15 min schedule while Claude is in use, and the event triggers above ask at the moments a
+    // reading is worth most. The idle interval is also the longest a reading may go without a refresh, so
+    // the usage feed and its readers (the iPhone relay) never see a reading older than about 15 minutes.
     static let activeInterval: TimeInterval = 180
     static let normalInterval: TimeInterval = 300
-    static let idleInterval: TimeInterval = 1_800
+    static let idleInterval: TimeInterval = 900
     static let idleAfter: TimeInterval = 1_800
     /// No two requests are ever closer than this, whatever asked for them ("Check now" included).
     static let hardMinimumGap: TimeInterval = 60
@@ -89,7 +91,7 @@ struct ClaudeUsagePollingState: Codable, Equatable {
 
     var fiveHourUtilization: Double? { Self.fiveHourUtilization(in: cachedData) }
 
-    /// Active (Claude in use, usage moving, or 5h ≥ 70%): 3 min. Normal: 5 min. Idle 30+ min: 30 min.
+    /// Active (Claude in use, usage moving, or 5h ≥ 70%): 3 min. Normal: 5 min. Idle 30+ min: 15 min.
     func refreshInterval(lastActivity: Date?, at now: Date) -> TimeInterval {
         let activeSinceRead = lastActivity.map { activity in fetchedAt.map { activity > $0 } ?? true } ?? false
         let active = activeSinceRead || readingChanged == true || (fiveHourUtilization ?? 0) >= 70

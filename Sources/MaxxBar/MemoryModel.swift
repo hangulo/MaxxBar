@@ -219,18 +219,7 @@ final class MemoryModel: ObservableObject {
             let result = LLMUsageReader.checkClaudeNow(in: base)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.claudeCheckID == id else { return }
-                // Merge only the Claude parts: a full refresh may have landed in the meantime.
-                var merged = self.llmUsage
-                merged.limits.removeAll { $0.name.hasPrefix("Claude") }
-                merged.limits.append(contentsOf: result.snapshot.limits.filter { $0.name.hasPrefix("Claude") })
-                merged.providerErrors["Claude"] = result.snapshot.providerErrors["Claude"]
-                merged.claudeSignInEndsAt = result.snapshot.claudeSignInEndsAt
-                merged.claudeNeedsSignIn = result.snapshot.claudeNeedsSignIn
-                merged.error = merged.providerErrors.isEmpty
-                    ? nil
-                    : merged.providerErrors.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: " ")
-                self.llmUsage = merged
-                let published = merged
+                let published = self.mergeClaudeCheck(result.snapshot)
                 let closedWindows = Self.feedClosedWindows(self.quotaWindowLedger)
                 DispatchQueue.global(qos: .utility).async {
                     _ = UsageFeedWriter.publish(published, closedWindows: closedWindows)
@@ -243,6 +232,58 @@ final class MemoryModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Takes the Claude parts of `claudeSnapshot` into the current usage (a full refresh may have landed in the
+    /// meantime, so nothing else is replaced) and returns the merged snapshot.
+    private func mergeClaudeCheck(_ claudeSnapshot: LLMUsageSnapshot) -> LLMUsageSnapshot {
+        var merged = llmUsage
+        merged.limits.removeAll { $0.name.hasPrefix("Claude") }
+        merged.limits.append(contentsOf: claudeSnapshot.limits.filter { $0.name.hasPrefix("Claude") })
+        merged.providerErrors["Claude"] = claudeSnapshot.providerErrors["Claude"]
+        merged.claudeSignInEndsAt = claudeSnapshot.claudeSignInEndsAt
+        merged.claudeNeedsSignIn = claudeSnapshot.claudeNeedsSignIn
+        merged.error = merged.providerErrors.isEmpty
+            ? nil
+            : merged.providerErrors.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: " ")
+        llmUsage = merged
+        return merged
+    }
+
+    /// The refresh socket's `refresh` command: the same Claude-only read as "Check now" (trigger `.manual`, so the
+    /// 429 cooldown, the 60 second gap and the hourly limit all apply), then the usage feed is rewritten with the
+    /// new reading time before `completion` runs. Works with the screen locked; it does not touch the popover UI.
+    func refreshClaudeForSocket(completion: @escaping @MainActor @Sendable (RefreshSocketProtocol.Reply) -> Void) {
+        let base = llmUsage
+        claudeCheckQueue.async {
+            let result = LLMUsageReader.checkClaudeNow(in: base)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let published = self.mergeClaudeCheck(result.snapshot)
+                let closedWindows = Self.feedClosedWindows(self.quotaWindowLedger)
+                DispatchQueue.global(qos: .utility).async {
+                    UsageFeedWriter.publish(published, closedWindows: closedWindows, force: true)
+                    let reply = Self.socketReply(from: published, skipped: result.skipped, requireFresh: true)
+                    DispatchQueue.main.async { completion(reply) }
+                }
+            }
+        }
+    }
+
+    /// The refresh socket's `status` command: what MaxxBar knows about the Claude reading, no request made.
+    func claudeStatusReply() -> RefreshSocketProtocol.Reply {
+        Self.socketReply(from: llmUsage, skipped: nil, requireFresh: false)
+    }
+
+    nonisolated private static func socketReply(
+        from usage: LLMUsageSnapshot, skipped: String?, requireFresh: Bool, now: Date = Date()
+    ) -> RefreshSocketProtocol.Reply {
+        let claude = usage.limits.first { $0.name == "Claude" }
+        let error = usage.providerErrors["Claude"]
+        return RefreshSocketProtocol.reply(
+            checkedAt: claude?.checkedAt ?? claude?.cachedAt, source: claude?.source, skipped: skipped,
+            error: error == skipped ? nil : error, now: now, requireFresh: requireFresh
+        )
     }
 
     /// "Sign in again": runs `claude auth login` in a visible Terminal window (never hidden: a background login
@@ -309,12 +350,18 @@ final class MemoryModel: ObservableObject {
         }
     }
 
+    /// `quotaOnly` is for ticks while the screen is locked or off: quotas only, reusing the last local scan
+    /// whatever its age (and waiting for a first scan if there is none yet).
     func refreshLLMUsageInBackground(
-        force: Bool = false, checkClaudeNow: Bool = false, refreshLocal: Bool = true,
+        force: Bool = false, checkClaudeNow: Bool = false, refreshLocal: Bool = true, quotaOnly: Bool = false,
         claudeTrigger: ClaudePollTrigger = .scheduled,
         completion: (@MainActor @Sendable () -> Void)? = nil
     ) {
         guard !isRefreshingLLMUsage else { return }
+        if quotaOnly, !LLMUsageReader.hasLocalUsageScan {
+            completion?()
+            return
+        }
         // 30s keeps the reader's 3-minute Claude schedule on time with the 15s app timer.
         if !force,
            let previousLLMUsageRefresh,
@@ -327,7 +374,8 @@ final class MemoryModel: ObservableObject {
         let closedWindows = Self.feedClosedWindows(quotaWindowLedger)
         DispatchQueue.global(qos: .utility).async {
             let usage = LLMUsageReader.read(
-                checkClaudeNow: checkClaudeNow, refreshLocal: refreshLocal, claudeTrigger: claudeTrigger
+                checkClaudeNow: checkClaudeNow, refreshLocal: refreshLocal, claudeTrigger: claudeTrigger,
+                quotaOnly: quotaOnly
             )
             Self.logFiveHourUsageWindow(from: usage)
             UsageFeedWriter.publish(usage, closedWindows: closedWindows)

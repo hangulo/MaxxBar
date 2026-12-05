@@ -118,6 +118,16 @@ assert(!UsageFeedWriter.publish(emptySnapshot, to: target))
 assert(UsageFeedWriter.publish(snapshot, to: target))
 assert(!UsageFeedWriter.publish(snapshot, to: target))
 assert(FileManager.default.fileExists(atPath: target.path))
+// An explicit refresh (the refresh socket) always leaves the new reading time in the file, even when only
+// checkedAt moved by less than the usual 5 minute resolution.
+var moved = snapshot
+let claudeIndex = moved.limits.firstIndex { $0.name == claude.provider }!
+let movedTime = (claude.checkedAt ?? now).addingTimeInterval(60)
+moved.limits[claudeIndex].checkedAt = movedTime
+assert(!UsageFeedWriter.publish(moved, to: target))
+assert(UsageFeedWriter.publish(moved, to: target, force: true))
+let rewritten = try UsageFeed.decoder().decode(UsageFeed.self, from: Data(contentsOf: target))
+assert(rewritten.providers.first { $0.provider == claude.provider }?.checkedAt == movedTime)
 try? FileManager.default.removeItem(at: dir)
 
 print("usage feed tests passed")
