@@ -26,6 +26,7 @@ enum TraceworkLauncher {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates = [
             ProcessInfo.processInfo.environment["TRACEWORK_PROJECT_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) },
+            home.appendingPathComponent("Code/Tracework/tracework", isDirectory: true),
             home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Claude-Codex/Projects/Trajectories", isDirectory: true),
             home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Claude/Projects/Trajectories", isDirectory: true)
         ].compactMap { $0 }
