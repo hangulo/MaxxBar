@@ -17,6 +17,8 @@ else
     exit 1
 fi'
 
+[ "$(find "$ROOT_DIR/Scripts" -name "test-*.sh" ! -name "test-all.sh" | wc -l)" -gt 0 ] || { echo "No checks found"; exit 1; }
+
 find "$ROOT_DIR/Scripts" -name "test-*.sh" ! -name "test-all.sh" -print0 |
     xargs -0 -n 1 -P "${JOBS:-6}" sh -c "$run_one" check || { echo "Some checks failed"; exit 1; }
 echo "All checks passed"
