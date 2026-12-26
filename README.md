@@ -98,7 +98,7 @@ Dist.noindex/MaxxBar.app/Contents/MacOS/MaxxBar --verify-popout-action
 
 ## Tests
 
-The tests are small programs compiled with `swiftc`:
+The tests are small programs compiled with `swiftc`. Run them all at the same time with `Scripts/test-all.sh`, or one at a time:
 
 ```sh
 Scripts/test-claude-polling.sh
